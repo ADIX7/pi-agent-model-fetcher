@@ -1,11 +1,6 @@
-import {
-  streamSimpleOpenAICompletions,
-  type Api,
-  type Context,
-  type Model,
-  type SimpleStreamOptions,
-  type OpenAICompletionsCompat,
-} from "@mariozechner/pi-ai";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Api, Model, OpenAICompletionsCompat } from "@mariozechner/pi-ai";
 import { getAgentDir } from "@mariozechner/pi-coding-agent";
 import type {
   ExtensionAPI,
@@ -48,32 +43,22 @@ interface Settings {
 
 interface VLLMModelInfo {
   id: string;
-  object: "model";
-  created: number;
-  owned_by: string;
-  max_model_len?: number; // Optional: context window size from vLLM
+  max_model_len?: number;
 }
-
-// Collect startup messages for display via pi.notify
-const startupMessages: Array<{ type: "error"; message: string }> = [];
-let hasDisplayedStartupMessages = false;
 
 function parseSettings(): Settings | null {
   try {
-    const fs = require("fs");
-    const agentDir = getAgentDir();
-    const settingsPath = `${agentDir}/settings.json`;
-    const content = fs.readFileSync(settingsPath, "utf-8");
+    const content = readFileSync(join(getAgentDir(), "settings.json"), "utf-8");
     return JSON.parse(content) as Settings;
-  } catch (error) {
+  } catch {
     return null;
   }
 }
 
 async function fetchVLLMModels(
   baseUrl: string,
+  timeoutMs: number,
   apiKey?: string,
-  timeoutMs?: number,
 ): Promise<VLLMModelInfo[]> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -83,28 +68,33 @@ async function fetchVLLMModels(
     headers["Authorization"] = `Bearer ${apiKey}`;
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const response = await fetch(`${baseUrl}/models`, {
-      headers,
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      throw new Error(
-        `Failed to fetch models: ${response.status} ${response.statusText}`,
-      );
-    }
-
-    return response.json().then((r) => r.data) as Promise<VLLMModelInfo[]>;
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
+  const response = await fetch(`${baseUrl}/models`, {
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch models: ${response.status} ${response.statusText}`,
+    );
   }
+  const body: unknown = await response.json();
+  if (
+    !body ||
+    typeof body !== "object" ||
+    !("data" in body) ||
+    !Array.isArray(body.data) ||
+    !body.data.every(
+      (model: unknown) =>
+        model !== null &&
+        typeof model === "object" &&
+        "id" in model &&
+        typeof model.id === "string" &&
+        model.id.length > 0,
+    )
+  ) {
+    throw new Error("Invalid vLLM models response");
+  }
+  return body.data as VLLMModelInfo[];
 }
 
 function matchPatterns(
@@ -138,91 +128,97 @@ function mergeOptions(
   };
 }
 
-export default async function (pi: ExtensionAPI) {
-  // Collect startup messages instead of logging to console
-  const collectError = (msg: string) =>
-    startupMessages.push({ type: "error", message: msg });
+function normalizeBaseUrl(url: string): string {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Provider URL must use HTTP or HTTPS");
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = pathname.endsWith("/v1") ? pathname : `${pathname}/v1`;
+  if (parsed.search || parsed.hash) {
+    throw new Error("Provider URL must not contain a query or fragment");
+  }
+  return parsed.toString().replace(/\/$/, "");
+}
 
-  async function loadRemoteProviders(
+function resolveApiKey(key?: string): string | undefined {
+  return key ? process.env[key] || key : undefined;
+}
+
+export default async function (pi: ExtensionAPI) {
+  const startupErrors: string[] = [];
+  const registered = new Set<string>();
+  let loadId = 0;
+
+  async function loadProviders(
     settings: Settings | null,
     notifyError: (msg: string) => void,
   ): Promise<void> {
-    await registerProviders(settings?.["remote-providers"], notifyError);
-  }
-
-  async function registerProviders(
-    providersConfig: Settings["remote-providers"],
-    notifyError: (msg: string) => void,
-  ): Promise<void> {
-    if (!providersConfig?.providers) {
+    const currentLoad = ++loadId;
+    const providersConfig = settings?.["remote-providers"];
+    if (!providersConfig?.providers || typeof providersConfig.providers !== "object") {
+      for (const name of registered) {
+        pi.unregisterProvider(name);
+      }
+      registered.clear();
       notifyError("No providers configured in settings.json.");
       return;
     }
 
-    const providerEntries = Object.entries(providersConfig.providers);
-    const activeProviders = providerEntries.filter(
-      ([, config]) => config.disabled !== true,
+    const configured = providersConfig;
+    const active = Object.entries(configured.providers).filter(
+      ([, config]) => config && !config.disabled,
     );
-    const requiredProviders = activeProviders.filter(
-      ([, config]) => config.optional !== true,
-    );
-    const optionalProviders = activeProviders.filter(
-      ([, config]) => config.optional === true,
-    );
+    const names = new Set(active.map(([name]) => name));
+    for (const name of registered) {
+      if (!names.has(name)) {
+        pi.unregisterProvider(name);
+        registered.delete(name);
+      }
+    }
 
-    const registerProvider = async (
+    async function register(
       serverName: string,
       config: ServerConfig,
-      required: boolean,
-    ): Promise<string | null> => {
-      if (!config.url) {
-        if (config.optional) {
-          return null;
-        }
-        return `${serverName}: URL not set`;
-      }
-
+      optional: boolean,
+    ): Promise<void> {
       try {
-        const timeoutMs = config.fetchTimeout
-          ? config.fetchTimeout.timeoutMs
-          : required
-            ? 1000 /* 1s for required providers */
-            : 500; /* 500ms for optional providers */
-
-        const modelData = await fetchVLLMModels(
-          config.url,
-          config.apiKey,
-          timeoutMs,
-        );
-
-        if (modelData.length === 0) {
-          return null;
+        if (!config.url) {
+          throw new Error("URL not set");
         }
-
-        const globalModelOptions = providersConfig.modelOptions ?? {};
+        const baseUrl = normalizeBaseUrl(config.url);
+        const timeoutMs = config.fetchTimeout?.timeoutMs ?? (optional ? 500 : 1000);
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+          throw new Error("fetchTimeout.timeoutMs must be a positive number");
+        }
+        const apiKey = resolveApiKey(config.apiKey);
+        const modelData = await fetchVLLMModels(baseUrl, timeoutMs, apiKey);
+        if (currentLoad !== loadId) return;
+        if (modelData.length === 0) {
+          if (registered.delete(serverName)) {
+            pi.unregisterProvider(serverName);
+          }
+          return;
+        }
 
         const models: Model<Api>[] = modelData.map((m) => {
-          const globalOptions = matchPatterns(m.id, globalModelOptions).reduce(
-            mergeOptions,
-            {},
-          );
+          const globalOptions = matchPatterns(
+            m.id,
+            configured.modelOptions ?? {},
+          ).reduce(mergeOptions, {});
           const providerOptions = matchPatterns(
             m.id,
             config.modelOptions ?? {},
           ).reduce(mergeOptions, {});
           const finalOptions = mergeOptions(globalOptions, providerOptions);
-
-          const contextWindow =
-            m.max_model_len ?? finalOptions.contextWindow ?? 128000;
-
           return {
             id: m.id,
             name: m.id,
-            api: "openai-completions" as Api,
+            api: "openai-completions",
             provider: serverName,
-            baseUrl: config.url,
+            baseUrl,
             reasoning: finalOptions.reasoning ?? false,
-            contextWindow,
+            contextWindow: finalOptions.contextWindow ?? m.max_model_len ?? 128000,
             maxTokens: finalOptions.maxTokens ?? 16384,
             input: finalOptions.input ?? ["text"],
             compat: finalOptions.compat,
@@ -230,143 +226,50 @@ export default async function (pi: ExtensionAPI) {
           };
         });
 
-        const streamFn = createStreamWrapper(config.apiKey);
-
         pi.registerProvider(serverName, {
-          baseUrl: config.url,
-          apiKey: config.apiKey ? `env:${config.apiKey}` : "placeholder",
+          baseUrl,
+          apiKey: apiKey ?? "placeholder",
           api: "openai-completions",
           models,
-          streamSimple: streamFn,
         });
-
-        return null;
+        registered.add(serverName);
       } catch (error) {
-        return `${serverName}: ${error instanceof Error ? error.message : String(error)}`;
+        if (currentLoad !== loadId) return;
+        if (registered.delete(serverName)) {
+          pi.unregisterProvider(serverName);
+        }
+        if (!optional) {
+          notifyError(
+            `${serverName}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
-    };
-
-    const reportPhaseResult = (
-      phaseName: "required" | "optional",
-      providers: Array<[string, ServerConfig]>,
-      errors: string[],
-    ): void => {
-      if (providers.length === 0) {
-        return;
-      }
-
-      if (errors.length > 0) {
-        notifyError(
-          `Failed to register ${errors.length} ${phaseName} server(s):\n${errors.join("\n")}`,
-        );
-      }
-    };
-
-    const loadProviderPhaseBlocking = async (
-      phaseName: "required" | "optional",
-      providers: Array<[string, ServerConfig]>,
-    ): Promise<void> => {
-      if (providers.length === 0) {
-        return;
-      }
-
-      const errors = (
-        await Promise.all(
-          providers.map(([serverName, config]) =>
-            registerProvider(serverName, config, true),
-          ),
-        )
-      ).filter((error): error is string => error !== null);
-
-      reportPhaseResult(phaseName, providers, errors);
-    };
-
-    const loadProviderPhaseInBackground = async (
-      phaseName: "required" | "optional",
-      providers: Array<[string, ServerConfig]>,
-    ): Promise<void> => {
-      if (providers.length === 0) {
-        return;
-      }
-
-      try {
-        const results = await Promise.all(
-          providers.map(([serverName, config]) =>
-            registerProvider(serverName, config, false),
-          ),
-        );
-        const errors = results.filter(
-          (error): error is string => error !== null,
-        );
-        reportPhaseResult(phaseName, providers, errors);
-      } catch (error) {
-        notifyError(
-          `Failed to finish loading ${phaseName} providers: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    };
-
-    await Promise.all([
-      loadProviderPhaseBlocking("required", requiredProviders),
-      loadProviderPhaseInBackground("optional", optionalProviders),
-    ]);
-  }
-
-  async function registerRemoteProviders(ctx: ExtensionContext): Promise<void> {
-    const settings = parseSettings();
-    await loadRemoteProviders(settings, (msg) => ctx.ui.notify(msg, "error"));
-  }
-
-  function createStreamWrapper(apiKey?: string) {
-    return (
-      model: Model<Api>,
-      context: Context,
-      options?: SimpleStreamOptions,
-    ) => {
-      return streamSimpleOpenAICompletions(model as any, context, {
-        ...options,
-        apiKey: apiKey ?? options?.apiKey ?? "placeholder",
-      });
-    };
-  }
-
-  // Register providers immediately on extension load
-  try {
-    const settings = parseSettings();
-    await loadRemoteProviders(settings, collectError);
-  } catch (err) {
-    collectError(
-      `Failed to load remote providers: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  // Display collected startup messages on first session start
-  // We only show them once by checking the flag before display
-  pi.on("session_start", async (_event, ctx) => {
-    if (hasDisplayedStartupMessages) {
-      return;
     }
 
-    const errors = startupMessages
-      .filter((m) => m.type === "error")
-      .map((m) => m.message);
+    const required: Promise<void>[] = [];
+    for (const [name, config] of active) {
+      const task = register(name, config, config.optional === true);
+      if (config.optional !== true) required.push(task);
+    }
+    await Promise.all(required);
+  }
 
-    startupMessages.length = 0; // Clear the array
-    hasDisplayedStartupMessages = true;
+  await loadProviders(parseSettings(), (msg) => startupErrors.push(msg));
 
-    if (errors.length > 0) {
+  pi.on("session_start", async (_event, ctx) => {
+    if (startupErrors.length > 0) {
       ctx.ui.notify(
-        `Remote model loading errors:\n${errors.join("\n")}`,
+        `Remote model loading errors:\n${startupErrors.join("\n")}`,
         "error",
       );
+      startupErrors.length = 0;
     }
   });
 
-  // Reload command with full UI feedback
   pi.registerCommand("reload-remote-providers", {
     description: "Reload remote vLLM providers without restart",
-    handler: async (_args, ctx) => {
-      await registerRemoteProviders(ctx);
+    handler: async (_args, ctx: ExtensionContext) => {
+      await loadProviders(parseSettings(), (msg) => ctx.ui.notify(msg, "error"));
     },
   });
 }

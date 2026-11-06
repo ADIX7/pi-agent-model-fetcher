@@ -2,6 +2,14 @@
 
 A pi agent plugin that connects to multiple vLLM instances, queries available models from each, and dynamically registers them as providers using the OpenAI-compatible streaming API.
 
+## Install
+
+Requires Pi 0.73.1 or later:
+
+```bash
+pi install npm:@adix7/pi-vllm-model-fetcher
+```
+
 ## Configuration
 
 Add the following to your `~/.pi/agent/settings.json`:
@@ -28,11 +36,12 @@ Add the following to your `~/.pi/agent/settings.json`:
 - `remote-providers` (required): Object containing `providers` map and optional `modelOptions`
   - `providers` (required): Object with server names as keys
     - Each server config contains:
-      - `url` (required): The URL of your vLLM instance
-      - `apiKey` (optional): API key for authentication
+      - `url` (required): vLLM server URL; `/v1` is appended unless already present (trailing slashes are accepted)
+      - `apiKey` (optional): Literal API key or environment-variable name, resolved for both model discovery and inference
       - `optional` (optional): If true, server errors won't block registration. Useful for non-critical providers.
       - `disabled` (optional): If true, the provider is completely skipped. Useful for temporarily disabling a provider without removing its configuration.
       - `modelOptions` (optional): Pattern-matched model options for this provider
+      - `fetchTimeout.timeoutMs` (optional): Positive model-discovery timeout in milliseconds (default: 1000 required, 500 optional)
   - `modelOptions` (optional): Global pattern-matched model options
 - Server names become provider prefixes (e.g., `local/model-name`, `remote-cluster/model-name`)
 
@@ -52,10 +61,10 @@ Options use pattern matching under `remote-providers.modelOptions` (global) or `
 - Wildcard `*` must be at the end only
 
 **Context Window Priority (lowest → highest):**
-1. `max_model_len` from vLLM API response (server-specified)
-2. Global `modelOptions` patterns
-3. Provider `modelOptions` patterns
-4. Hardcoded fallback (`128,000`)
+1. Hardcoded fallback (`128,000`)
+2. `max_model_len` from vLLM API response
+3. Global `modelOptions` patterns
+4. Provider `modelOptions` patterns
 
 **Other options** (`maxTokens`, `reasoning`, `input`) use pattern priority:
 1. Hardcoded defaults
@@ -117,10 +126,10 @@ Patterns match against model IDs from vLLM API (no provider prefix).
 4. Use `/model` to select from available providers
 
 The plugin will:
-- Fetch available models from each server's `GET {url}/models`
+- Fetch available models from each server's `GET {normalized-url}/models` (normally `/v1/models`)
 - Register each server as a distinct provider
 - Skip servers with no models
-- Report errors for unreachable servers
+- Report errors for unreachable required servers; optional servers fail silently
 
 ## Example
 
@@ -193,8 +202,8 @@ You can reload remote providers without restarting the pi agent:
 This command:
 - Re-reads `settings.json`
 - Re-fetches models from all configured servers
-- Re-registers providers with updated models
-- Shows notifications for any errors
+- Re-registers providers with updated models and removes deleted, disabled, empty, or failed providers
+- Shows notifications for required-provider errors
 
 Use this after:
 - Adding/removing servers from `settings.json`
@@ -206,18 +215,16 @@ Use this after:
 
 - **Error: "No providers configured in settings.json."**: Add `remote-providers.providers` to `~/.pi/agent/settings.json`
 - **Error: "Failed to register N server(s)"**: Check that unreachable servers are running and URLs are correct
-- **Warning: "No models found"**: Server is reachable but has no models loaded
-- **Reload not working**: Ensure you're using pi agent version 0.51+ which supports custom commands
+- **No models listed**: Check that the server has loaded models and its URL is correct
+- **Reload not working**: Ensure you're using Pi 0.73.1 or later
 
 ## How It Works
 
-1. On `session_start`, reads `~/.pi/agent/settings.json`
-2. Iterates over the `remote-providers.providers` object
-3. Fetches models from each server's `/v1/models` endpoint
-4. Skips servers with no models (warning only)
-5. Wraps `streamSimpleOpenAICompletions` with server-specific API key
-6. Registers each server as a distinct provider
-7. Shows error notification if any servers fail
+1. During extension loading, reads `~/.pi/agent/settings.json`
+2. Fetches required servers' `/v1/models` before startup; optional servers load in the background
+3. Registers each server as a provider using Pi's OpenAI-compatible streaming API
+4. Removes stale providers when reloading or when a server returns no models
+5. Shows startup notifications for required-provider failures
 
 ## License
 

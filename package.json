@@ -2,27 +2,37 @@
 	"name": "@adix7/pi-vllm-model-fetcher",
 	"version": "1.0.0",
 	"type": "module",
-	"description": "Pi agent plugin that fetches models from a local vLLM instance",
-	"types": "./dist/index.d.ts",
+	"description": "Discover and register models from remote vLLM servers in Pi",
 	"scripts": {
 		"clean": "rm -rf dist",
 		"build": "tsc",
-		"check": "tsc --noEmit"
+		"check": "tsc --noEmit",
+		"test": "node --test test/*.test.mjs"
 	},
 	"pi": {
 		"extensions": [
 			"./src/index.ts"
 		]
 	},
-	"keywords": [],
+	"keywords": [
+		"pi-package",
+		"pi",
+		"vllm"
+	],
 	"author": "",
 	"license": "MIT",
 	"peerDependencies": {
-		"@mariozechner/pi-coding-agent": "*"
+		"@mariozechner/pi-ai": "*",
+		"@mariozechner/pi-coding-agent": ">=0.73.1"
 	},
 	"devDependencies": {
 		"@types/node": "^26.6.6",
 		"@mariozechner/pi-coding-agent": "^0.73.1",
 		"typescript": "^7.0.2"
-	}
+	},
+	"files": [
+		"src/",
+		"README.md",
+		"LICENSE"
+	]
 }

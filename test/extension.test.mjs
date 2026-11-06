@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import extension from "../src/index.ts";
+
+const model = (id = "Qwen/model", max_model_len = 4096) => ({ id, max_model_len });
+const response = (data) => new Response(JSON.stringify({ data }), { status: 200 });
+
+async function setup(config, fetcher) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-vllm-test-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const previousFetch = globalThis.fetch;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  globalThis.fetch = fetcher;
+  const providers = new Map();
+  const notifications = [];
+  const commands = new Map();
+  const handlers = new Map();
+  const pi = {
+    registerProvider: (name, value) => providers.set(name, value),
+    unregisterProvider: (name) => providers.delete(name),
+    registerCommand: (name, value) => commands.set(name, value),
+    on: (name, fn) => handlers.set(name, fn),
+  };
+  const ctx = { ui: { notify: (message) => notifications.push(message) } };
+  const writeSettings = (settings) => writeFileSync(join(dir, "settings.json"), JSON.stringify({ "remote-providers": settings }));
+  writeSettings(config);
+  await extension(pi);
+  return {
+    providers, notifications, writeSettings,
+    startup: () => handlers.get("session_start")({}, ctx),
+    reload: () => commands.get("reload-remote-providers").handler("", ctx),
+    cleanup: () => {
+      globalThis.fetch = previousFetch;
+      if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("normalizes URL, authenticates discovery and uses configured context window", async () => {
+  let requested;
+  const t = await setup({
+    modelOptions: { "Qwen/*": { contextWindow: 8192 } },
+    providers: { local: { url: "http://localhost:8000/", apiKey: "secret", modelOptions: { "Qwen/model": { contextWindow: 16384 } } } },
+  }, async (url, options) => {
+    requested = { url, options };
+    return response([model()]);
+  });
+  try {
+    assert.equal(requested.url, "http://localhost:8000/v1/models");
+    assert.equal(requested.options.headers.Authorization, "Bearer secret");
+    assert.equal(t.providers.get("local").baseUrl, "http://localhost:8000/v1");
+    assert.equal(t.providers.get("local").models[0].contextWindow, 16384);
+    assert.equal(t.providers.get("local").apiKey, "secret");
+    assert.equal(t.providers.get("local").streamSimple, undefined); // use Pi's per-provider auth, not a global API override
+  } finally { t.cleanup(); }
+});
+
+test("server context window used without override; environment key is resolved", async () => {
+  process.env.VLLM_TEST_KEY = "resolved-secret";
+  let auth;
+  const t = await setup({ providers: { local: { url: "http://localhost:8000/v1/", apiKey: "VLLM_TEST_KEY" } } }, async (_, options) => {
+    auth = options.headers.Authorization;
+    return response([model()]);
+  });
+  try {
+    assert.equal(auth, "Bearer resolved-secret");
+    assert.equal(t.providers.get("local").baseUrl, "http://localhost:8000/v1");
+    assert.equal(t.providers.get("local").models[0].contextWindow, 4096);
+  } finally { delete process.env.VLLM_TEST_KEY; t.cleanup(); }
+});
+
+test("optional servers do not block startup or emit errors", async () => {
+  let rejectOptional;
+  const t = await setup({ providers: {
+    local: { url: "http://localhost:8000" },
+    backup: { url: "http://backup:8000", optional: true },
+  } }, async (url) => url.includes("backup") ? new Promise((_, reject) => { rejectOptional = reject; }) : response([model()]));
+  try {
+    assert.deepEqual([...t.providers.keys()], ["local"]);
+    rejectOptional(new Error("unreachable"));
+    await new Promise((resolve) => setImmediate(resolve));
+    await t.startup();
+    assert.deepEqual(t.notifications, []);
+  } finally { t.cleanup(); }
+});
+
+test("optional discovery registers later, but stale results cannot undo a reload", async () => {
+  const pending = [];
+  const t = await setup({ providers: { backup: { url: "http://backup:8000", optional: true } } },
+    async () => new Promise((resolve) => pending.push(resolve)));
+  try {
+    assert.equal(t.providers.size, 0);
+    pending.shift()(response([model()]));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(t.providers.size, 1);
+    t.writeSettings({ providers: { backup: { url: "http://backup:8000", optional: true, disabled: true } } });
+    await t.reload();
+    assert.equal(t.providers.size, 0);
+    t.writeSettings({ providers: { backup: { url: "http://backup:8000", optional: true } } });
+    await t.reload();
+    t.writeSettings({ providers: {} });
+    await t.reload();
+    pending.shift()(response([model()]));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(t.providers.size, 0);
+  } finally { t.cleanup(); }
+});
+
+test("reload updates and removes providers, including empty and failed servers", async () => {
+  let data = [model()];
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" }, old: { url: "http://old:8000" } } }, async (url) => {
+    if (url.includes("localhost") && data === null) throw new Error("offline");
+    return response(url.includes("localhost") ? data : [model("old-model")]);
+  });
+  try {
+    assert.equal(t.providers.size, 2);
+    t.writeSettings({ providers: { local: { url: "http://localhost:8000" } } });
+    await t.reload();
+    assert.deepEqual([...t.providers.keys()], ["local"]);
+    data = [];
+    await t.reload();
+    assert.equal(t.providers.size, 0);
+    data = [model()];
+    await t.reload();
+    assert.equal(t.providers.size, 1);
+    data = null;
+    await t.reload();
+    assert.equal(t.providers.size, 0);
+    assert.match(t.notifications.at(-1), /local: offline/);
+    t.writeSettings({ providers: { local: { url: "http://localhost:8000", disabled: true } } });
+    await t.reload();
+    assert.equal(t.providers.size, 0);
+  } finally { t.cleanup(); }
+});
+
+test("rejects malformed responses and enforces timeout while reading body", async () => {
+  // AbortSignal.timeout uses an unref'd timer; keep the test process alive.
+  const keepAlive = setTimeout(() => {}, 100);
+  const t = await setup({ providers: { local: { url: "http://localhost:8000", fetchTimeout: { timeoutMs: 20 } } } }, async (_, { signal }) => {
+    return new Response(new ReadableStream({ start(controller) {
+      signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    } }), { status: 200 });
+  });
+  try {
+    assert.equal(t.providers.size, 0);
+    await t.startup();
+    assert.match(t.notifications.at(-1), /local:/);
+    globalThis.fetch = async () => response({ id: "invalid" });
+    await t.reload();
+    assert.match(t.notifications.at(-1), /Invalid vLLM models response/);
+  } finally { clearTimeout(keepAlive); t.cleanup(); }
+});
