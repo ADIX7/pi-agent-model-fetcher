@@ -155,3 +155,20 @@ test("rejects malformed responses and enforces timeout while reading body", asyn
     assert.match(t.notifications.at(-1), /Invalid vLLM models response/);
   } finally { clearTimeout(keepAlive); t.cleanup(); }
 });
+
+
+test("refreshModels discovers replaced models without re-registering the provider", async () => {
+  let data = [model("Qwen/first", 4096)];
+  const t = await setup({ providers: { grace: { url: "http://localhost:8000" } } }, async () => response(data));
+  try {
+    const provider = t.providers.get("grace");
+    const signal = new AbortController().signal;
+    assert.deepEqual(provider.models.map((item) => item.id), ["Qwen/first"]);
+    data = [model("Qwen/second", 8192)];
+    const updated = await provider.refreshModels({ signal });
+    assert.deepEqual(updated.map((item) => item.id), ["Qwen/second"]);
+    assert.equal(updated[0].contextWindow, 8192);
+    data = [];
+    assert.deepEqual(await provider.refreshModels({ signal }), []);
+  } finally { t.cleanup(); }
+});

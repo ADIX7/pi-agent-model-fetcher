@@ -59,6 +59,7 @@ async function fetchVLLMModels(
   baseUrl: string,
   timeoutMs: number,
   apiKey?: string,
+  signal?: AbortSignal,
 ): Promise<VLLMModelInfo[]> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -70,7 +71,7 @@ async function fetchVLLMModels(
 
   const response = await fetch(`${baseUrl}/models`, {
     headers,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     throw new Error(
@@ -201,7 +202,7 @@ export default async function (pi: ExtensionAPI) {
           return;
         }
 
-        const models: Model<Api>[] = modelData.map((m) => {
+        const toModels = (items: VLLMModelInfo[]): Model<Api>[] => items.map((m) => {
           const globalOptions = matchPatterns(
             m.id,
             configured.modelOptions ?? {},
@@ -226,12 +227,16 @@ export default async function (pi: ExtensionAPI) {
           };
         });
 
-        pi.registerProvider(serverName, {
+        // The currently installed Pi supports refreshModels; older peer types omit it.
+        const provider = {
           baseUrl,
           apiKey: apiKey ?? "placeholder",
-          api: "openai-completions",
-          models,
-        });
+          api: "openai-completions" as const,
+          models: toModels(modelData),
+          refreshModels: async ({ signal }: { signal: AbortSignal }) =>
+            toModels(await fetchVLLMModels(baseUrl, timeoutMs, apiKey, signal)),
+        };
+        pi.registerProvider(serverName, provider);
         registered.add(serverName);
       } catch (error) {
         if (currentLoad !== loadId) return;

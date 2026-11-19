@@ -128,6 +128,7 @@ Patterns match against model IDs from vLLM API (no provider prefix).
 The plugin will:
 - Fetch available models from each server's `GET {normalized-url}/models` (normally `/v1/models`)
 - Register each server as a distinct provider
+- On Pi 1.5+, support on-demand model discovery through `ctx.modelRegistry.refresh({ providers: ["grace"], force: true, allowNetwork: true, signal })`; useful when a vLLM server loads a new model while Pi is running
 - Skip servers with no models
 - Report errors for unreachable required servers; optional servers fail silently
 
