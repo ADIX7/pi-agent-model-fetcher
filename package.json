@@ -1,6 +1,6 @@
 {
 	"name": "@adix7/pi-vllm-model-fetcher",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"type": "module",
 	"description": "Discover and register models from remote vLLM servers in Pi",
 	"scripts": {
