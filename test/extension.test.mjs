@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import extension from "../src/index.ts";
+import extension, { deps } from "../src/index.ts";
 
 const model = (id = "Qwen/model", max_model_len = 4096) => ({ id, max_model_len });
 const response = (data) => new Response(JSON.stringify({ data }), { status: 200 });
@@ -32,6 +32,8 @@ async function setup(config, fetcher) {
     providers, notifications, writeSettings,
     startup: () => handlers.get("session_start")({}, ctx),
     reload: () => commands.get("reload-remote-providers").handler("", ctx),
+    compact: (event, hookCtx) => handlers.get("session_before_compact")?.(event, hookCtx),
+    hasCompactHook: () => handlers.has("session_before_compact"),
     cleanup: () => {
       globalThis.fetch = previousFetch;
       if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -171,4 +173,98 @@ test("refreshModels discovers replaced models without re-registering the provide
     data = [];
     assert.deepEqual(await provider.refreshModels({ signal }), []);
   } finally { t.cleanup(); }
+});
+
+function stubSdk(stubs) {
+  const previous = { compact: deps.compact, streamSimple: deps.streamSimple };
+  Object.assign(deps, stubs);
+  return () => Object.assign(deps, previous);
+}
+
+const compactEvent = () => ({
+  preparation: { firstKeptEntryId: "entry-1" },
+  customInstructions: "focus on tests",
+  signal: new AbortController().signal,
+});
+const compactCtx = (provider, id = "Qwen/model", thinkingLevel = "medium", notify = () => {}) => ({
+  model: { provider, id, reasoning: true },
+  thinkingLevel,
+  ui: { notify },
+});
+
+test("compaction of fetched models summarizes without thinking, using the provider key", async () => {
+  let args;
+  const restore = stubSdk({
+    compact: async (...callArgs) => { args = callArgs; return { summary: "s", firstKeptEntryId: "entry-1", tokensBefore: 10 }; },
+    streamSimple: (model, context, options) => ({ model, context, options }),
+  });
+  const t = await setup({ providers: { local: { url: "http://localhost:8000", apiKey: "secret" } } }, async () => response([model()]));
+  try {
+    const event = compactEvent();
+    const result = await t.compact(event, compactCtx("local"));
+    assert.equal(args[0], event.preparation);
+    assert.equal(args[1].id, "Qwen/model");
+    assert.equal(args[2], "secret"); // provider API key
+    assert.equal(args[4], "focus on tests");
+    assert.equal(args[5], event.signal);
+    assert.equal(args[6], "off"); // thinking is forced off for summaries
+    assert.equal(typeof args[7], "function"); // streaming summarization keeps the request alive
+    assert.deepEqual(result, { compaction: { summary: "s", firstKeptEntryId: "entry-1", tokensBefore: 10 } });
+  } finally { restore(); t.cleanup(); }
+});
+
+test("compactionMaxTokens caps the summary request, compactionThinking keeps the level", async () => {
+  const calls = [];
+  const restore = stubSdk({
+    compact: async (preparation, model, apiKey, headers, ci, signal, thinkingLevel, streamFn) => {
+      calls.push(thinkingLevel);
+      if (streamFn) streamFn(model, { messages: [] }, { temperature: 1 });
+      return { summary: "s", firstKeptEntryId: "entry-1", tokensBefore: 1 };
+    },
+    streamSimple: (model, context, options) => calls.push(options),
+  });
+  const t = await setup({
+    providers: { local: { url: "http://localhost:8000", modelOptions: { "Qwen/model": { compactionMaxTokens: 4096 } } } },
+  }, async () => response([model()]));
+  try {
+    await t.compact(compactEvent(), compactCtx("local"));
+    assert.deepEqual(calls, ["off", { temperature: 1, maxTokens: 4096 }]);
+
+    t.writeSettings({ providers: { local: { url: "http://localhost:8000", modelOptions: { "Qwen/*": { compactionThinking: true } } } } });
+    await t.reload();
+    calls.length = 0;
+    await t.compact(compactEvent(), compactCtx("local"));
+    // Thinking kept, no cap configured; the stream wrapper still forwards the request options.
+    assert.deepEqual(calls, ["medium", { temperature: 1 }]);
+  } finally { restore(); t.cleanup(); }
+});
+
+test("compaction hook leaves Pi alone for other providers and already-thinking-free runs", async () => {
+  let called = 0;
+  const restore = stubSdk({ compact: async () => { called += 1; return {}; }, streamSimple: () => ({}) });
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" } } }, async () => response([model()]));
+  try {
+    assert.equal(t.hasCompactHook(), true);
+    assert.equal(await t.compact(compactEvent(), compactCtx("github-copilot", "gpt-6.2-sol")), undefined);
+    assert.equal(called, 0);
+    // Thinking is already off and no output cap is set: Pi's own summarization stays in charge.
+    assert.equal(await t.compact(compactEvent(), compactCtx("local", "Qwen/model", "off")), undefined);
+    assert.equal(called, 0);
+  } finally { restore(); t.cleanup(); }
+});
+
+test("compaction failures are reported and rethrown, aborts stay silent", async () => {
+  const restore = stubSdk({ compact: async () => { throw new Error("Summarization hit the token cap"); }, streamSimple: () => ({}) });
+  const notifications = [];
+  const notify = (message) => notifications.push(message);
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" } } }, async () => response([model()]));
+  try {
+    await assert.rejects(() => t.compact(compactEvent(), compactCtx("local", "Qwen/model", "medium", notify)), /token cap/);
+    assert.match(notifications.at(-1), /local\/Qwen\/model: Summarization hit the token cap/);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(() => t.compact({ ...compactEvent(), signal: aborted.signal }, compactCtx("local", "Qwen/model", "medium", notify)), /token cap/);
+    assert.equal(notifications.length, 1); // aborts are Pi's normal cancel path, not an error
+  } finally { restore(); t.cleanup(); }
 });

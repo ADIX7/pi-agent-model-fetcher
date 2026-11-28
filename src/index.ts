@@ -1,10 +1,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as piAi from "@mariozechner/pi-ai";
 import type { Api, Model, OpenAICompletionsCompat } from "@mariozechner/pi-ai";
-import { getAgentDir } from "@mariozechner/pi-coding-agent";
+import type { StreamFn, ThinkingLevel } from "@mariozechner/pi-agent-core";
+import { compact as compactSdk, getAgentDir } from "@mariozechner/pi-coding-agent";
 import type {
+  CompactionResult,
   ExtensionAPI,
   ExtensionContext,
+  SessionBeforeCompactEvent,
 } from "@mariozechner/pi-coding-agent";
 
 interface ModelOptions {
@@ -13,7 +17,43 @@ interface ModelOptions {
   reasoning?: boolean;
   input?: Array<"text" | "image">;
   compat?: OpenAICompletionsCompat;
+  /** Keep the session thinking level for compaction summaries (default: false, thinking is turned off). */
+  compactionThinking?: boolean;
+  /** Cap output tokens of compaction summaries; self-hosted servers otherwise generate up to the whole window. */
+  compactionMaxTokens?: number;
 }
+
+/**
+ * Pi's `compact()` as the running Pi declares it. The pinned peer types end the signature at
+ * `thinkingLevel` (no `streamFn`, `env`, `retry`, `callbacks`, `sessionId`) and Pi does not export
+ * `CompactionPreparation`, so `preparation` stays opaque and the entry point is cast once in `deps`.
+ */
+type CompactFn = (
+  preparation: unknown,
+  model: Model<Api>,
+  apiKey: string | undefined,
+  headers?: Record<string, string>,
+  customInstructions?: string,
+  signal?: AbortSignal,
+  thinkingLevel?: ThinkingLevel,
+  streamFn?: StreamFn,
+  env?: Record<string, string>,
+  retry?: unknown,
+  callbacks?: unknown,
+  sessionId?: string,
+) => Promise<CompactionResult>;
+
+/** `thinkingLevel` was added to the context after the pinned peer types. */
+type CompactContext = ExtensionContext & { thinkingLevel?: ThinkingLevel };
+
+/**
+ * Pi entry points used by the compaction hook; replaceable in tests. Pi aliases these package
+ * specifiers to its own running modules, so the calls execute Pi's compaction and streaming code.
+ */
+export const deps = {
+  compact: compactSdk as unknown as CompactFn,
+  streamSimple: (piAi as unknown as { streamSimple?: StreamFn }).streamSimple,
+};
 
 interface FetchTimeoutOptions {
   timeoutMs: number;
@@ -149,6 +189,9 @@ function resolveApiKey(key?: string): string | undefined {
 export default async function (pi: ExtensionAPI) {
   const startupErrors: string[] = [];
   const registered = new Set<string>();
+  // Per-provider registration state the compaction hook needs: the request key and the pattern
+  // matched options of every discovered model.
+  const providerState = new Map<string, { apiKey?: string; options: Map<string, ModelOptions> }>();
   let loadId = 0;
 
   async function loadProviders(
@@ -160,6 +203,7 @@ export default async function (pi: ExtensionAPI) {
     if (!providersConfig?.providers || typeof providersConfig.providers !== "object") {
       for (const name of registered) {
         pi.unregisterProvider(name);
+        providerState.delete(name);
       }
       registered.clear();
       notifyError("No providers configured in settings.json.");
@@ -174,6 +218,7 @@ export default async function (pi: ExtensionAPI) {
     for (const name of registered) {
       if (!names.has(name)) {
         pi.unregisterProvider(name);
+        providerState.delete(name);
         registered.delete(name);
       }
     }
@@ -198,10 +243,14 @@ export default async function (pi: ExtensionAPI) {
         if (modelData.length === 0) {
           if (registered.delete(serverName)) {
             pi.unregisterProvider(serverName);
+            providerState.delete(serverName);
           }
           return;
         }
 
+        // Kept across refreshModels calls so the compaction hook sees options of late-discovered models.
+        const resolvedOptions = providerState.get(serverName)?.options ?? new Map<string, ModelOptions>();
+        resolvedOptions.clear();
         const toModels = (items: VLLMModelInfo[]): Model<Api>[] => items.map((m) => {
           const globalOptions = matchPatterns(
             m.id,
@@ -212,6 +261,7 @@ export default async function (pi: ExtensionAPI) {
             config.modelOptions ?? {},
           ).reduce(mergeOptions, {});
           const finalOptions = mergeOptions(globalOptions, providerOptions);
+          resolvedOptions.set(m.id, finalOptions);
           return {
             id: m.id,
             name: m.id,
@@ -237,12 +287,14 @@ export default async function (pi: ExtensionAPI) {
             toModels(await fetchVLLMModels(baseUrl, timeoutMs, apiKey, signal)),
         };
         pi.registerProvider(serverName, provider);
+        providerState.set(serverName, { apiKey, options: resolvedOptions });
         registered.add(serverName);
       } catch (error) {
         if (currentLoad !== loadId) return;
         if (registered.delete(serverName)) {
           pi.unregisterProvider(serverName);
         }
+        providerState.delete(serverName);
         if (!optional) {
           notifyError(
             `${serverName}: ${error instanceof Error ? error.message : String(error)}`,
@@ -268,6 +320,56 @@ export default async function (pi: ExtensionAPI) {
         "error",
       );
       startupErrors.length = 0;
+    }
+  });
+
+  // Self-hosted servers are slow enough that a thinking summary can run for ten minutes: Pi sends
+  // the whole history with the session thinking level and no output cap. Summarize with Pi's own
+  // compact(), but with thinking off and an optional output cap. Non-vLLM models keep Pi's path.
+  pi.on("session_before_compact", async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
+    const model = ctx.model;
+    if (!model) return;
+    const state = providerState.get(model.provider);
+    if (!state) return;
+
+    const options = state.options.get(model.id);
+    const { thinkingLevel } = ctx as CompactContext;
+    const thinkingIsOn =
+      !!model.reasoning && thinkingLevel !== undefined && thinkingLevel !== "off";
+    const maxTokens = options?.compactionMaxTokens;
+    if (!thinkingIsOn && maxTokens === undefined) return; // Nothing to override.
+
+    const summaryThinkingLevel: ThinkingLevel =
+      options?.compactionThinking === true && thinkingLevel !== undefined ? thinkingLevel : "off";
+    const streamFn: StreamFn | undefined = deps.streamSimple
+      ? (streamModel, context, requestOptions) =>
+          deps.streamSimple!(
+            streamModel,
+            context,
+            maxTokens === undefined ? requestOptions : { ...requestOptions, maxTokens },
+          )
+      : undefined;
+
+    try {
+      const result = await deps.compact(
+        event.preparation,
+        model,
+        state.apiKey,
+        undefined,
+        event.customInstructions,
+        event.signal,
+        summaryThinkingLevel,
+        streamFn,
+      );
+      return { compaction: result };
+    } catch (error) {
+      if (!event.signal?.aborted) {
+        ctx.ui.notify(
+          `Compaction failed for ${model.provider}/${model.id}: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+      }
+      throw error;
     }
   });
 
