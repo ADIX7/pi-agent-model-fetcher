@@ -1,6 +1,6 @@
-# Remote vLLM Provider Plugin
+# Remote Model Provider Plugin
 
-A pi agent plugin that connects to multiple vLLM instances, queries available models from each, and dynamically registers them as providers using the OpenAI-compatible streaming API.
+A pi agent plugin that connects to multiple self-hosted model servers — vLLM and LiteLLM proxies — queries the models each one serves, and dynamically registers them as providers using the OpenAI-compatible streaming API.
 
 ## Install
 
@@ -23,6 +23,9 @@ Add the following to your `~/.pi/agent/settings.json`:
       },
       "remote-cluster": {
         "url": "https://vllm.company.com"
+      },
+      "grace": {
+        "url": "http://192.168.0.100:4000"
       }
     }
   }
@@ -47,16 +50,38 @@ API keys live in `~/.pi/agent/model-fetcher-secrets.json`, a JSON object mapping
 - A malformed file is reported as an error instead of silently dropping credentials.
 - The file is re-read on startup and on `/reload-remote-providers`, so rotated keys apply without a Pi restart.
 
+### Supported Server Types
+
+Both kinds of server are auto-detected per provider — there is no type to configure, and both are registered through the same OpenAI-compatible completions API:
+
+| Server | Model list | Context window (`max_model_len`) |
+| --- | --- | --- |
+| **vLLM** | `GET {url}{path}/models` → `data[].id` | `data[].max_model_len` on the same row |
+| **LiteLLM** | `GET {url}{path}/model/info` → `data[].model_name` | `data[].model_info.max_model_len` |
+
+Discovery asks the richer endpoint first (`/model/info`), then the OpenAI-standard one (`/models`) if the probe 404s, is refused, times out, returns a malformed body, or lists nothing. So:
+
+- A vLLM server costs one wasted request that 404s immediately.
+- A LiteLLM proxy never gets its `/models` requested.
+- `/models` stays the authority on which models exist: an empty or unusable `/model/info` listing falls back instead of silently registering nothing.
+- Failures of the probe are never reported — they are the expected way to tell the two server types apart. Only the endpoint actually relied on can fail the provider.
+
+Two LiteLLM details worth knowing:
+
+- When the proxy serves one `model_name` from several deployments, `/model/info` lists it once per deployment and **the last row's `max_model_len` is used**, i.e. the deployment configured last.
+- `/model/info` is a metadata route, so a key restricted to `llm_api_routes` (the "AI API" key type) can be refused with 403 and discovery falls back to `/models`, which usually advertises no window. If the plugin then warns about models without `max_model_len`, either use a Default key type or set `contextWindow` in `modelOptions`.
+
 ### Fields
 
 - `remote-providers` (required): Object containing `providers` map and optional `modelOptions`
   - `providers` (required): Object with server names as keys
     - Each server config contains:
-      - `url` (required): vLLM server URL; `/v1` is appended unless already present (trailing slashes are accepted)
+      - `url` (required): server URL; `path` is appended unless the URL already ends with it (trailing slashes are accepted)
+      - `path` (optional): path the server's OpenAI-compatible endpoints live under, default `"/v1"` (so `http://host:8000` means `http://host:8000/v1`). Use `""` for a server mounted at the root. It applies to both discovery endpoints and to the chat requests Pi sends
       - `optional` (optional): If true, server errors won't block registration. Useful for non-critical providers.
       - `disabled` (optional): If true, the provider is completely skipped. Useful for temporarily disabling a provider without removing its configuration.
       - `modelOptions` (optional): Pattern-matched model options for this provider
-      - `fetchTimeout.timeoutMs` (optional): Positive model-discovery timeout in milliseconds (default: 1000 required, 500 optional)
+      - `fetchTimeout.timeoutMs` (optional): Positive model-discovery timeout in milliseconds per request (default: 1000 required, 500 optional). Discovery takes at most this long when one endpoint answers; a stalled first request adds the 300 ms hedge before the second one starts, so the worst case is about `timeoutMs + 300`
   - `modelOptions` (optional): Global pattern-matched model options
 - Server names become provider prefixes (e.g., `local/model-name`, `remote-cluster/model-name`)
 
@@ -78,8 +103,8 @@ Options use pattern matching under `remote-providers.modelOptions` (global) or `
 - Wildcard `*` must be at the end only
 
 **Context Window Priority (lowest → highest):**
-1. Hardcoded fallback (`128,000`)
-2. `max_model_len` from vLLM API response
+1. Hardcoded fallback (`128,000`) — reported in a startup warning naming the models that landed on it
+2. `max_model_len` from the server (`data[].max_model_len` on vLLM, `data[].model_info.max_model_len` on LiteLLM)
 3. Global `modelOptions` patterns
 4. Provider `modelOptions` patterns
 
@@ -88,7 +113,7 @@ Options use pattern matching under `remote-providers.modelOptions` (global) or `
 2. Global `modelOptions` patterns
 3. Provider `modelOptions` patterns
 
-Patterns match against model IDs from vLLM API (no provider prefix).
+Patterns match against model IDs reported by the server (no provider prefix).
 
 ### Compaction
 
@@ -181,17 +206,18 @@ Recommended for thinking models:
 
 ## Usage
 
-1. Start your vLLM instances
+1. Start your model servers (vLLM or a LiteLLM proxy in front of them)
 2. Configure `settings.json` with all server endpoints
 3. Restart pi agent or run `/reload-remote-providers`
 4. Use `/model` to select from available providers
 
 The plugin will:
-- Fetch available models from each server's `GET {normalized-url}/models` (normally `/v1/models`)
+- Fetch available models from each server (see [Supported Server Types](#supported-server-types))
 - Register each server as a distinct provider
-- On Pi 1.5+, support on-demand model discovery through `ctx.modelRegistry.refresh({ providers: ["grace"], force: true, allowNetwork: true, signal })`; useful when a vLLM server loads a new model while Pi is running
+- On Pi 1.5+, support on-demand model discovery through `ctx.modelRegistry.refresh({ providers: ["grace"], force: true, allowNetwork: true, signal })`; useful when a server loads a new model while Pi is running
 - Skip servers with no models
 - Report errors for unreachable required servers; optional servers fail silently
+- Warn about models that ended up on the hardcoded 128000 context window
 
 ## Example
 
@@ -274,13 +300,14 @@ Use this after:
 - **Error: "No providers configured in settings.json."**: Add `remote-providers.providers` to `~/.pi/agent/settings.json`
 - **Error: "Failed to register N server(s)"**: Check that unreachable servers are running and URLs are correct
 - **No models listed**: Check that the server has loaded models and its URL is correct
+- **Warning: "N model(s) without max_model_len, using 128000"**: Neither endpoint reported a context window, so compaction will trigger on the hardcoded default. Check the server actually advertises it — `curl -H "Authorization: Bearer $KEY" http://server:4000/model/info | grep -o 'max_model_len[^,]*'` (LiteLLM) or the same on `/v1/models` (vLLM). On LiteLLM this usually means the key is refused on the metadata route (see [Supported Server Types](#supported-server-types)); otherwise set `contextWindow` in `modelOptions`
 - **Reload not working**: Ensure you're using Pi 0.73.1 or later
 - **Stuck on "Auto-compacting..." / "Compacting context..." for minutes**: The summary request is being generated by the server, not hung. Confirm with `curl -s http://server:8000/metrics | grep generation_tokens_total` — if it climbs, the model is writing the summary. Thinking is turned off for compaction by this plugin; add `compactionMaxTokens` and/or compact earlier (see [Compaction](#compaction)). Pressing Esc cancels the summary and leaves the context untouched, so it retriggers on the next turn
 
 ## How It Works
 
 1. During extension loading, reads `~/.pi/agent/settings.json`
-2. Fetches required servers' `/v1/models` before startup; optional servers load in the background
+2. Discovers required servers before startup (`/model/info`, falling back to `/models`); optional servers load in the background
 3. Registers each server as a provider using Pi's OpenAI-compatible streaming API
 4. Removes stale providers when reloading or when a server returns no models
 5. Shows startup notifications for required-provider failures

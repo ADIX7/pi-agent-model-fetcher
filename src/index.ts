@@ -65,6 +65,8 @@ type ModelOptionsMap = {
 
 interface ServerConfig {
   url: string;
+  /** Path the server's OpenAI-compatible endpoints live under (default `"/v1"`; `""` for a server at the root). */
+  path?: string;
   optional?: boolean;
   disabled?: boolean;
   modelOptions?: ModelOptionsMap;
@@ -80,10 +82,24 @@ interface Settings {
   };
 }
 
-interface VLLMModelInfo {
+/** A model as one of the supported servers describes it. */
+interface ServerModel {
   id: string;
   max_model_len?: number;
 }
+
+/** OpenAI-compatible endpoint prefix appended to a provider URL unless `path` overrides it. */
+const DEFAULT_API_PATH = "/v1";
+
+/**
+ * A LiteLLM proxy answers `/model/info` in milliseconds and vLLM 404s just as fast, so the probe
+ * normally costs nothing. When it does not answer within this window the fallback request starts
+ * alongside it instead of queueing behind a stalled probe.
+ */
+const HEDGE_DELAY_MS = 300;
+
+/** Context window used when neither the server nor `modelOptions` provides one. */
+const DEFAULT_CONTEXT_WINDOW = 128000;
 
 function parseSettings(): Settings | null {
   try {
@@ -133,12 +149,16 @@ function readSecrets(): Record<string, string> {
   return secrets;
 }
 
-async function fetchVLLMModels(
-  baseUrl: string,
-  timeoutMs: number,
-  apiKey?: string,
-  signal?: AbortSignal,
-): Promise<VLLMModelInfo[]> {
+interface JsonRequest {
+  url: string;
+  /** Endpoint name used in failure messages, e.g. `models` or `model info`. */
+  label: string;
+  timeoutMs: number;
+  apiKey?: string;
+  signal?: AbortSignal;
+}
+
+async function fetchJson({ url, label, timeoutMs, apiKey, signal }: JsonRequest): Promise<unknown> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -147,33 +167,143 @@ async function fetchVLLMModels(
     headers["Authorization"] = `Bearer ${apiKey}`;
   }
 
-  const response = await fetch(`${baseUrl}/models`, {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const response = await fetch(url, {
     headers,
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) {
     throw new Error(
-      `Failed to fetch models: ${response.status} ${response.statusText}`,
+      `Failed to fetch ${label}: ${response.status} ${response.statusText}`,
     );
   }
-  const body: unknown = await response.json();
+  return response.json();
+}
+
+/** `GET /models` as served by vLLM: every item is a callable id, `max_model_len` rides along. */
+function parseModelsResponse(body: unknown): ServerModel[] {
   if (
     !body ||
     typeof body !== "object" ||
     !("data" in body) ||
     !Array.isArray(body.data) ||
     !body.data.every(
-      (model: unknown) =>
-        model !== null &&
-        typeof model === "object" &&
-        "id" in model &&
-        typeof model.id === "string" &&
-        model.id.length > 0,
+      (item: unknown) =>
+        item !== null &&
+        typeof item === "object" &&
+        "id" in item &&
+        typeof item.id === "string" &&
+        item.id.length > 0,
     )
   ) {
-    throw new Error("Invalid vLLM models response");
+    throw new Error("Invalid models response");
   }
-  return body.data as VLLMModelInfo[];
+  return body.data as ServerModel[];
+}
+
+/**
+ * `GET /model/info` as served by LiteLLM, which reports the context window here and not on
+ * `/models`. `model_name` is the name to call (`litellm_params.model` is the upstream behind it);
+ * a name repeated across rows is the same public model on several deployments, and the last row
+ * wins, so the registered model shows the deployment the proxy was configured with last.
+ * Rows without a usable name are noise and skipped, rows without a window become "no window".
+ */
+function parseModelInfoResponse(body: unknown): ServerModel[] {
+  if (
+    !body ||
+    typeof body !== "object" ||
+    !("data" in body) ||
+    !Array.isArray(body.data)
+  ) {
+    throw new Error("Invalid model info response");
+  }
+  const windows = new Map<string, number | undefined>();
+  for (const item of body.data) {
+    if (!item || typeof item !== "object") continue;
+    const { model_name: name, model_info: info } = item as {
+      model_name?: unknown;
+      model_info?: unknown;
+    };
+    if (typeof name !== "string" || name.length === 0) continue;
+    const limit =
+      info && typeof info === "object"
+        ? (info as { max_model_len?: unknown }).max_model_len
+        : undefined;
+    windows.set(
+      name,
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined,
+    );
+  }
+  return [...windows].map(([id, max_model_len]) =>
+    max_model_len === undefined ? { id } : { id, max_model_len },
+  );
+}
+
+/**
+ * Discover a server's models whichever kind of server it is: vLLM answers `/models` (with
+ * `max_model_len`), LiteLLM answers `/model/info` (with `model_info.max_model_len`) and neither
+ * answers the other's endpoint, so the richer endpoint is tried first and the OpenAI-standard one
+ * covers for it. An AI-API-scoped LiteLLM key is refused on `/model/info`, and older or bare vLLM
+ * servers 404 it, so a probe failure is normal traffic: only the endpoint actually relied on is
+ * ever reported.
+ */
+async function fetchServerModels(
+  baseUrl: string,
+  timeoutMs: number,
+  apiKey?: string,
+  signal?: AbortSignal,
+): Promise<ServerModel[]> {
+  let fallback: Promise<ServerModel[]> | null = null;
+  // A promise that can be awaited without ever rejecting, for when the probe wins anyway.
+  let fallbackSettled: Promise<void> | null = null;
+  const startFallback = (): Promise<ServerModel[]> => {
+    if (!fallback) {
+      fallback = fetchJson({ url: `${baseUrl}/models`, label: "models", timeoutMs, apiKey, signal }).then(
+        parseModelsResponse,
+      );
+      fallbackSettled = fallback.then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+    return fallback;
+  };
+
+  let probeSettled = false;
+  // Unref'd so a stalled probe never keeps the process (or a test run) alive; cleared below.
+  const hedge = setTimeout(() => {
+    if (!probeSettled) startFallback();
+  }, HEDGE_DELAY_MS);
+  hedge.unref?.();
+
+  let probeResult: ServerModel[] | null;
+  try {
+    const probed = await fetchJson({
+      url: `${baseUrl}/model/info`,
+      label: "model info",
+      timeoutMs,
+      apiKey,
+      signal,
+    }).then(parseModelInfoResponse);
+    probeSettled = true;
+    // A well-formed but empty listing proves nothing about what the proxy will serve; the standard
+    // endpoint is the authority on that.
+    probeResult = probed.length > 0 ? probed : null;
+  } catch {
+    probeSettled = true;
+    probeResult = null;
+  }
+
+  try {
+    if (probeResult) {
+      // Hedge already fired: honour "wait for both" rather than dropping the loser mid-flight.
+      if (fallbackSettled) await fallbackSettled;
+      return probeResult;
+    }
+    return await startFallback();
+  } finally {
+    clearTimeout(hedge);
+  }
 }
 
 function matchPatterns(
@@ -207,21 +337,31 @@ function mergeOptions(
   };
 }
 
-function normalizeBaseUrl(url: string): string {
+/**
+ * Absolute URL the server's OpenAI-compatible endpoints sit under. `path` (default `/v1`) is
+ * appended unless the URL already ends with it, so `http://host:8000` and `http://host:8000/v1`
+ * keep meaning the same thing; `""` addresses a server mounted at the root.
+ */
+function normalizeBaseUrl(url: string, path: string = DEFAULT_API_PATH): string {
   const parsed = new URL(url);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Provider URL must use HTTP or HTTPS");
   }
-  const pathname = parsed.pathname.replace(/\/+$/, "");
-  parsed.pathname = pathname.endsWith("/v1") ? pathname : `${pathname}/v1`;
   if (parsed.search || parsed.hash) {
     throw new Error("Provider URL must not contain a query or fragment");
   }
+  if (path.includes("?") || path.includes("#") || path.split("/").some((segment) => segment === ".." || segment === ".")) {
+    throw new Error("Provider path must be a plain path without a query, fragment, or traversal");
+  }
+  const prefix = path === "" ? "" : `/${path.replace(/^\/+|\/+$/g, "")}`;
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = prefix && !pathname.endsWith(prefix) ? `${pathname}${prefix}` : pathname;
   return parsed.toString().replace(/\/$/, "");
 }
 
 export default async function (pi: ExtensionAPI) {
   const startupErrors: string[] = [];
+  const startupWarnings: string[] = [];
   const registered = new Set<string>();
   // Per-provider registration state the compaction hook needs: the request key and the pattern
   // matched options of every discovered model.
@@ -231,6 +371,7 @@ export default async function (pi: ExtensionAPI) {
   async function loadProviders(
     settings: Settings | null,
     notifyError: (msg: string) => void,
+    notifyWarning: (msg: string) => void,
   ): Promise<void> {
     const currentLoad = ++loadId;
     let secrets: Record<string, string>;
@@ -279,15 +420,15 @@ export default async function (pi: ExtensionAPI) {
         if (!config.url) {
           throw new Error("URL not set");
         }
-        const baseUrl = normalizeBaseUrl(config.url);
+        const baseUrl = normalizeBaseUrl(config.url, config.path);
         const timeoutMs = config.fetchTimeout?.timeoutMs ?? (optional ? 500 : 1000);
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
           throw new Error("fetchTimeout.timeoutMs must be a positive number");
         }
         const apiKey = secrets[serverName];
-        let modelData: VLLMModelInfo[];
+        let modelData: ServerModel[];
         try {
-          modelData = await fetchVLLMModels(baseUrl, timeoutMs, apiKey);
+          modelData = await fetchServerModels(baseUrl, timeoutMs, apiKey);
         } catch (error) {
           const status = error instanceof Error && /\b401\b|\b403\b/.test(error.message);
           if (status && !(serverName in secrets)) {
@@ -307,31 +448,49 @@ export default async function (pi: ExtensionAPI) {
         // Kept across refreshModels calls so the compaction hook sees options of late-discovered models.
         const resolvedOptions = providerState.get(serverName)?.options ?? new Map<string, ModelOptions>();
         resolvedOptions.clear();
-        const toModels = (items: VLLMModelInfo[]): Model<Api>[] => items.map((m) => {
-          const globalOptions = matchPatterns(
-            m.id,
-            configured.modelOptions ?? {},
-          ).reduce(mergeOptions, {});
-          const providerOptions = matchPatterns(
-            m.id,
-            config.modelOptions ?? {},
-          ).reduce(mergeOptions, {});
-          const finalOptions = mergeOptions(globalOptions, providerOptions);
-          resolvedOptions.set(m.id, finalOptions);
-          return {
-            id: m.id,
-            name: m.id,
-            api: "openai-completions",
-            provider: serverName,
-            baseUrl,
-            reasoning: finalOptions.reasoning ?? false,
-            contextWindow: finalOptions.contextWindow ?? m.max_model_len ?? 128000,
-            maxTokens: finalOptions.maxTokens ?? 16384,
-            input: finalOptions.input ?? ["text"],
-            compat: finalOptions.compat,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          };
-        });
+        const toModels = (items: ServerModel[]): Model<Api>[] => {
+          const noWindow: string[] = [];
+          const built = items.map((m) => {
+            const globalOptions = matchPatterns(
+              m.id,
+              configured.modelOptions ?? {},
+            ).reduce(mergeOptions, {});
+            const providerOptions = matchPatterns(
+              m.id,
+              config.modelOptions ?? {},
+            ).reduce(mergeOptions, {});
+            const finalOptions = mergeOptions(globalOptions, providerOptions);
+            resolvedOptions.set(m.id, finalOptions);
+            if (finalOptions.contextWindow === undefined && m.max_model_len === undefined) {
+              noWindow.push(m.id);
+            }
+            return {
+              id: m.id,
+              name: m.id,
+              api: "openai-completions",
+              provider: serverName,
+              baseUrl,
+              reasoning: finalOptions.reasoning ?? false,
+              contextWindow: finalOptions.contextWindow ?? m.max_model_len ?? DEFAULT_CONTEXT_WINDOW,
+              maxTokens: finalOptions.maxTokens ?? 16384,
+              input: finalOptions.input ?? ["text"],
+              compat: finalOptions.compat,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            };
+          });
+          // A server that advertises no window anywhere leaves the model on the hardcoded default,
+          // which silently decides when compaction triggers; and an empty LiteLLM listing falls back
+          // to /models, which may not advertise windows either. Name the models instead of leaving
+          // it to be discovered the slow way. Optional servers stay quiet, as with their errors.
+          if (noWindow.length > 0 && !optional) {
+            const listed = noWindow.join(", ");
+            notifyWarning(
+              `${serverName}: ${noWindow.length} model(s) without max_model_len,`
+                + ` using ${DEFAULT_CONTEXT_WINDOW}: ${listed}`,
+            );
+          }
+          return built;
+        };
 
         // The currently installed Pi supports refreshModels; older peer types omit it.
         const provider = {
@@ -340,7 +499,7 @@ export default async function (pi: ExtensionAPI) {
           api: "openai-completions" as const,
           models: toModels(modelData),
           refreshModels: async ({ signal }: { signal: AbortSignal }) =>
-            toModels(await fetchVLLMModels(baseUrl, timeoutMs, apiKey, signal)),
+            toModels(await fetchServerModels(baseUrl, timeoutMs, apiKey, signal)),
         };
         pi.registerProvider(serverName, provider);
         providerState.set(serverName, { apiKey, options: resolvedOptions });
@@ -367,7 +526,11 @@ export default async function (pi: ExtensionAPI) {
     await Promise.all(required);
   }
 
-  await loadProviders(parseSettings(), (msg) => startupErrors.push(msg));
+  await loadProviders(
+    parseSettings(),
+    (msg) => startupErrors.push(msg),
+    (msg) => startupWarnings.push(msg),
+  );
 
   pi.on("session_start", async (_event, ctx) => {
     if (startupErrors.length > 0) {
@@ -377,11 +540,18 @@ export default async function (pi: ExtensionAPI) {
       );
       startupErrors.length = 0;
     }
+    if (startupWarnings.length > 0) {
+      ctx.ui.notify(
+        `Remote model loading warnings:\n${startupWarnings.join("\n")}`,
+        "warning",
+      );
+      startupWarnings.length = 0;
+    }
   });
 
   // Self-hosted servers are slow enough that a thinking summary can run for ten minutes: Pi sends
   // the whole history with the session thinking level and no output cap. Summarize with Pi's own
-  // compact(), but with thinking off and an optional output cap. Non-vLLM models keep Pi's path.
+  // compact(), but with thinking off and an optional output cap. Other providers keep Pi's path.
   pi.on("session_before_compact", async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
     const model = ctx.model;
     if (!model) return;
@@ -430,9 +600,13 @@ export default async function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("reload-remote-providers", {
-    description: "Reload remote vLLM providers without restart",
+    description: "Reload remote model providers without restart",
     handler: async (_args, ctx: ExtensionContext) => {
-      await loadProviders(parseSettings(), (msg) => ctx.ui.notify(msg, "error"));
+      await loadProviders(
+        parseSettings(),
+        (msg) => ctx.ui.notify(msg, "error"),
+        (msg) => ctx.ui.notify(msg, "warning"),
+      );
     },
   });
 }
