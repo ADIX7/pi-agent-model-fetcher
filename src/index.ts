@@ -65,7 +65,6 @@ type ModelOptionsMap = {
 
 interface ServerConfig {
   url: string;
-  apiKey?: string;
   optional?: boolean;
   disabled?: boolean;
   modelOptions?: ModelOptionsMap;
@@ -93,6 +92,45 @@ function parseSettings(): Settings | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * API keys live outside version-controlled settings.json, in `<agent-dir>/model-fetcher-secrets.json`:
+ * a JSON object mapping provider name to key. The file is read fresh on every load, so rotated keys
+ * are picked up by `/reload-remote-providers` without a restart. A missing file means every provider
+ * is unauthenticated; a malformed file is an error rather than a silent drop of credentials.
+ */
+const SECRETS_FILENAME = "model-fetcher-secrets.json";
+
+function secretsPath(): string {
+  return join(getAgentDir(), SECRETS_FILENAME);
+}
+
+function readSecrets(): Record<string, string> {
+  let content: string;
+  try {
+    content = readFileSync(secretsPath(), "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read ${secretsPath()}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${secretsPath()}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${SECRETS_FILENAME} must contain a JSON object of provider name to API key`);
+  }
+  const secrets: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value !== "string" || value.length === 0) {
+      throw new Error(`${SECRETS_FILENAME}: value for "${name}" must be a non-empty string`);
+    }
+    secrets[name] = value;
+  }
+  return secrets;
 }
 
 async function fetchVLLMModels(
@@ -182,10 +220,6 @@ function normalizeBaseUrl(url: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
-function resolveApiKey(key?: string): string | undefined {
-  return key ? process.env[key] || key : undefined;
-}
-
 export default async function (pi: ExtensionAPI) {
   const startupErrors: string[] = [];
   const registered = new Set<string>();
@@ -199,6 +233,19 @@ export default async function (pi: ExtensionAPI) {
     notifyError: (msg: string) => void,
   ): Promise<void> {
     const currentLoad = ++loadId;
+    let secrets: Record<string, string>;
+    try {
+      secrets = readSecrets();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      for (const [, config] of Object.entries(settings?.["remote-providers"]?.providers ?? {})) {
+        if (config && config.optional !== true && !config.disabled) {
+          notifyError(message);
+          break;
+        }
+      }
+      return;
+    }
     const providersConfig = settings?.["remote-providers"];
     if (!providersConfig?.providers || typeof providersConfig.providers !== "object") {
       for (const name of registered) {
@@ -237,8 +284,17 @@ export default async function (pi: ExtensionAPI) {
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
           throw new Error("fetchTimeout.timeoutMs must be a positive number");
         }
-        const apiKey = resolveApiKey(config.apiKey);
-        const modelData = await fetchVLLMModels(baseUrl, timeoutMs, apiKey);
+        const apiKey = secrets[serverName];
+        let modelData: VLLMModelInfo[];
+        try {
+          modelData = await fetchVLLMModels(baseUrl, timeoutMs, apiKey);
+        } catch (error) {
+          const status = error instanceof Error && /\b401\b|\b403\b/.test(error.message);
+          if (status && !(serverName in secrets)) {
+            throw new Error(`${error.message} and provider "${serverName}" is not in ${secretsPath()}`);
+          }
+          throw error;
+        }
         if (currentLoad !== loadId) return;
         if (modelData.length === 0) {
           if (registered.delete(serverName)) {

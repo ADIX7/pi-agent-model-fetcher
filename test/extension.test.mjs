@@ -8,7 +8,7 @@ import extension, { deps } from "../src/index.ts";
 const model = (id = "Qwen/model", max_model_len = 4096) => ({ id, max_model_len });
 const response = (data) => new Response(JSON.stringify({ data }), { status: 200 });
 
-async function setup(config, fetcher) {
+async function setup(config, fetcher, secrets = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pi-vllm-test-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousFetch = globalThis.fetch;
@@ -26,10 +26,12 @@ async function setup(config, fetcher) {
   };
   const ctx = { ui: { notify: (message) => notifications.push(message) } };
   const writeSettings = (settings) => writeFileSync(join(dir, "settings.json"), JSON.stringify({ "remote-providers": settings }));
+  const writeSecrets = (value) => writeFileSync(join(dir, "model-fetcher-secrets.json"), typeof value === "string" ? value : JSON.stringify(value));
   writeSettings(config);
+  writeSecrets(secrets);
   await extension(pi);
   return {
-    providers, notifications, writeSettings,
+    providers, notifications, writeSettings, writeSecrets,
     startup: () => handlers.get("session_start")({}, ctx),
     reload: () => commands.get("reload-remote-providers").handler("", ctx),
     compact: (event, hookCtx) => handlers.get("session_before_compact")?.(event, hookCtx),
@@ -43,15 +45,15 @@ async function setup(config, fetcher) {
   };
 }
 
-test("normalizes URL, authenticates discovery and uses configured context window", async () => {
+test("normalizes URL, authenticates discovery from the secrets file, and uses configured context window", async () => {
   let requested;
   const t = await setup({
     modelOptions: { "Qwen/*": { contextWindow: 8192 } },
-    providers: { local: { url: "http://localhost:8000/", apiKey: "secret", modelOptions: { "Qwen/model": { contextWindow: 16384 } } } },
+    providers: { local: { url: "http://localhost:8000/", modelOptions: { "Qwen/model": { contextWindow: 16384 } } } },
   }, async (url, options) => {
     requested = { url, options };
     return response([model()]);
-  });
+  }, { local: "secret" });
   try {
     assert.equal(requested.url, "http://localhost:8000/v1/models");
     assert.equal(requested.options.headers.Authorization, "Bearer secret");
@@ -62,18 +64,61 @@ test("normalizes URL, authenticates discovery and uses configured context window
   } finally { t.cleanup(); }
 });
 
-test("server context window used without override; environment key is resolved", async () => {
-  process.env.VLLM_TEST_KEY = "resolved-secret";
+test("server context window used without override; providers absent from the secrets file fetch unauthenticated", async () => {
   let auth;
-  const t = await setup({ providers: { local: { url: "http://localhost:8000/v1/", apiKey: "VLLM_TEST_KEY" } } }, async (_, options) => {
+  const t = await setup({ providers: { local: { url: "http://localhost:8000/v1/" } } }, async (_, options) => {
     auth = options.headers.Authorization;
     return response([model()]);
   });
   try {
-    assert.equal(auth, "Bearer resolved-secret");
+    assert.equal(auth, undefined);
     assert.equal(t.providers.get("local").baseUrl, "http://localhost:8000/v1");
     assert.equal(t.providers.get("local").models[0].contextWindow, 4096);
-  } finally { delete process.env.VLLM_TEST_KEY; t.cleanup(); }
+    assert.equal(t.providers.get("local").apiKey, "placeholder");
+  } finally { t.cleanup(); }
+});
+
+test("a 401 for a provider missing from the secrets file names the secrets file", async () => {
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" } } }, async () => new Response("", { status: 401 }));
+  try {
+    await t.startup();
+    assert.match(t.notifications.at(-1), /401.*model-fetcher-secrets\.json/);
+  } finally { t.cleanup(); }
+});
+
+test("malformed secrets file fails loudly instead of dropping credentials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-vllm-test-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const previousFetch = globalThis.fetch;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  globalThis.fetch = async () => response([model()]);
+  try {
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ "remote-providers": { providers: { local: { url: "http://localhost:8000" } } } }));
+    writeFileSync(join(dir, "model-fetcher-secrets.json"), "{not json");
+    const providers = new Map();
+    const notifications = [];
+    const pi = { registerProvider: (n, v) => providers.set(n, v), unregisterProvider: (n) => providers.delete(n), registerCommand: () => {}, on: (name, fn) => handlers.set(name, fn) };
+    const handlers = new Map();
+    await extension(pi);
+    await handlers.get("session_start")({}, { ui: { notify: (m) => notifications.push(m) } });
+    assert.equal(providers.size, 0);
+    assert.match(notifications.at(-1), /Invalid JSON in .*model-fetcher-secrets\.json/);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reload picks up a rotated key from the secrets file", async () => {
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" } } }, async () => response([model()]), { local: "old-key" });
+  try {
+    assert.equal(t.providers.get("local").apiKey, "old-key");
+    t.writeSecrets({ local: "new-key" });
+    await t.reload();
+    assert.equal(t.providers.get("local").apiKey, "new-key");
+  } finally { t.cleanup(); }
 });
 
 test("optional servers do not block startup or emit errors", async () => {
@@ -198,13 +243,13 @@ test("compaction of fetched models summarizes without thinking, using the provid
     compact: async (...callArgs) => { args = callArgs; return { summary: "s", firstKeptEntryId: "entry-1", tokensBefore: 10 }; },
     streamSimple: (model, context, options) => ({ model, context, options }),
   });
-  const t = await setup({ providers: { local: { url: "http://localhost:8000", apiKey: "secret" } } }, async () => response([model()]));
+  const t = await setup({ providers: { local: { url: "http://localhost:8000" } } }, async () => response([model()]), { local: "secret" });
   try {
     const event = compactEvent();
     const result = await t.compact(event, compactCtx("local"));
     assert.equal(args[0], event.preparation);
     assert.equal(args[1].id, "Qwen/model");
-    assert.equal(args[2], "secret"); // provider API key
+    assert.equal(args[2], "secret"); // provider API key from the secrets file
     assert.equal(args[4], "focus on tests");
     assert.equal(args[5], event.signal);
     assert.equal(args[6], "off"); // thinking is forced off for summaries

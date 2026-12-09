@@ -19,17 +19,33 @@ Add the following to your `~/.pi/agent/settings.json`:
   "remote-providers": {
     "providers": {
       "local": {
-        "url": "http://localhost:8000",
-        "apiKey": "your-api-key"
+        "url": "http://localhost:8000"
       },
       "remote-cluster": {
-        "url": "https://vllm.company.com",
-        "apiKey": "another-key"
+        "url": "https://vllm.company.com"
       }
     }
   }
 }
 ```
+
+Servers that need a bearer token get their key from `~/.pi/agent/model-fetcher-secrets.json` (see [API Keys](#api-keys)); keys never go into `settings.json`.
+
+### API Keys
+
+API keys live in `~/.pi/agent/model-fetcher-secrets.json`, a JSON object mapping provider name to key:
+
+```json
+{
+  "local": "your-api-key",
+  "remote-cluster": "another-key"
+}
+```
+
+- Keep the file out of version control and protect it (`chmod 600`).
+- A provider absent from the file is fetched unauthenticated (fine for open vLLM servers).
+- A malformed file is reported as an error instead of silently dropping credentials.
+- The file is re-read on startup and on `/reload-remote-providers`, so rotated keys apply without a Pi restart.
 
 ### Fields
 
@@ -37,7 +53,6 @@ Add the following to your `~/.pi/agent/settings.json`:
   - `providers` (required): Object with server names as keys
     - Each server config contains:
       - `url` (required): vLLM server URL; `/v1` is appended unless already present (trailing slashes are accepted)
-      - `apiKey` (optional): Literal API key or environment-variable name, resolved for both model discovery and inference
       - `optional` (optional): If true, server errors won't block registration. Useful for non-critical providers.
       - `disabled` (optional): If true, the provider is completely skipped. Useful for temporarily disabling a provider without removing its configuration.
       - `modelOptions` (optional): Pattern-matched model options for this provider
@@ -199,12 +214,10 @@ Set `optional: true` for providers that shouldn't block startup if unavailable:
   "remote-providers": {
     "providers": {
       "local": {
-        "url": "http://localhost:8000",
-        "apiKey": "your-api-key"
+        "url": "http://localhost:8000"
       },
       "backup": {
         "url": "https://backup-vllm.example.com",
-        "apiKey": "backup-key",
         "optional": true
       }
     }
@@ -223,12 +236,10 @@ Set `disabled: true` to completely skip a provider without removing its configur
   "remote-providers": {
     "providers": {
       "local": {
-        "url": "http://localhost:8000",
-        "apiKey": "your-api-key"
+        "url": "http://localhost:8000"
       },
       "maintenance": {
         "url": "https://vllm.maintenance.example.com",
-        "apiKey": "temp-key",
         "disabled": true
       }
     }
